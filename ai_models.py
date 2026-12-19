@@ -9,18 +9,34 @@ from functools import lru_cache
 from huggingface_hub import hf_hub_download
 
 RICE_REPO = "Raiyan465/kom-bish-rice-leaf"
-PLANT_REPO = "KumarjitC/plantulus-doctor"
 
-CROP_ALIASES = {
-    "paddy": ["rice", "paddy"],
-    "black_gram": ["black gram", "urad"],
-    "tomato": ["tomato"],
-    "brinjal": ["brinjal", "eggplant"],
-    "snake_gourd": ["snake gourd"],
-    "bottle_gourd": ["bottle gourd"],
-    "okra": ["okra", "lady's finger"],
-    "groundnut": ["groundnut", "peanut"]
-}
+SUPPORTED_CROPS = [
+    "paddy",
+    "black_gram",
+    "tomato",
+    "brinjal",
+    "snake_gourd",
+    "bottle_gourd",
+    "okra",
+    "groundnut"
+]
+
+# Official model-card calibration settings
+TEMPERATURE = 0.6396
+CONFIDENCE_THRESHOLD = 0.91
+MARGIN_THRESHOLD = 0.20
+BLAST_THRESHOLD = 0.999
+BLB_THRESHOLD = 0.955
+
+MEAN = np.array(
+    [0.485, 0.456, 0.406],
+    dtype=np.float32
+)
+
+STD = np.array(
+    [0.229, 0.224, 0.225],
+    dtype=np.float32
+)
 
 
 def prepare_image(data):
@@ -28,91 +44,126 @@ def prepare_image(data):
     image = ImageOps.exif_transpose(image).convert("RGB")
 
     width, height = image.size
+
     scale = 256 / min(width, height)
 
-    image = image.resize((
-        round(width * scale),
-        round(height * scale)
-    ), Image.Resampling.BICUBIC)
+    image = image.resize(
+        (
+            round(width * scale),
+            round(height * scale)
+        ),
+        Image.Resampling.BICUBIC
+    )
 
     width, height = image.size
-    left = (width - 256) // 2
-    top = (height - 256) // 2
 
-    image = image.crop((
-        left, top, left + 256, top + 256
-    ))
+    left = (width - 224) // 2
+    top = (height - 224) // 2
 
-    return image
+    return image.crop(
+        (left, top, left + 224, top + 224)
+    )
 
 
-def crop_center(image, size=224):
-    width, height = image.size
-    left = (width - size) // 2
-    top = (height - size) // 2
+def preprocess_rice(data):
+    image = prepare_image(data)
 
-    return image.crop((
-        left, top, left + size, top + size
-    ))
+    pixels = np.asarray(
+        image,
+        dtype=np.float32
+    )
+
+    pixels = pixels / 255.0
+    pixels = (pixels - MEAN) / STD
+
+    # NHWC to NCHW
+    pixels = np.transpose(
+        pixels,
+        (2, 0, 1)
+    )
+
+    return np.expand_dims(pixels, axis=0)
 
 
 def softmax(values):
+    values = np.asarray(values, dtype=np.float64)
+
     values = values - np.max(values)
-    exp = np.exp(values)
-    return exp / np.sum(exp)
+
+    exp_values = np.exp(values)
+
+    return exp_values / np.sum(exp_values)
 
 
 @lru_cache(maxsize=1)
-def load_rice():
+def load_rice_model():
+
     model_path = hf_hub_download(
-        RICE_REPO, "model.onnx"
+        repo_id=RICE_REPO,
+        filename="model.onnx"
     )
 
     labels_path = hf_hub_download(
-        RICE_REPO, "labels.json"
+        repo_id=RICE_REPO,
+        filename="labels.json"
     )
 
     with open(labels_path, encoding="utf-8") as f:
         config = json.load(f)
+
+    classes = config.get("classes")
+
+    if not isinstance(classes, list) or len(classes) != 4:
+        raise RuntimeError(
+            "Rice model labels are missing or invalid."
+        )
 
     session = ort.InferenceSession(
         model_path,
         providers=["CPUExecutionProvider"]
     )
 
-    return session, config
+    inputs = session.get_inputs()
+    outputs = session.get_outputs()
+
+    if len(inputs) != 1 or len(outputs) != 1:
+        raise RuntimeError(
+            "Unexpected ONNX model input/output count."
+        )
+
+    input_name = inputs[0].name
+    output_name = outputs[0].name
+
+    if input_name != "input" or output_name != "logits":
+        raise RuntimeError(
+            "ONNX tensor names do not match model documentation."
+        )
+
+    return session, classes, input_name, output_name
 
 
 def predict_rice(data):
-    session, config = load_rice()
 
-    image = crop_center(prepare_image(data))
-
-    pixels = np.asarray(
-        image, dtype=np.float32
-    ) / 255.0
-
-    mean = np.array(
-        [0.485, 0.456, 0.406],
-        dtype=np.float32
+    session, classes, input_name, output_name = (
+        load_rice_model()
     )
 
-    std = np.array(
-        [0.229, 0.224, 0.225],
-        dtype=np.float32
-    )
-
-    pixels = (pixels - mean) / std
-    pixels = np.transpose(pixels, (2, 0, 1))
-    pixels = np.expand_dims(pixels, axis=0)
+    pixels = preprocess_rice(data)
 
     output = session.run(
-        ["logits"],
-        {"input": pixels}
-    )[0][0]
+        [output_name],
+        {input_name: pixels}
+    )[0]
+
+    logits = np.asarray(output).reshape(-1)
+
+    if len(logits) != len(classes):
+        raise RuntimeError(
+            "Model output does not match class labels."
+        )
 
     probabilities = softmax(
-        output / config["temperature"]
+        logits / TEMPERATURE
     )
 
     order = np.argsort(probabilities)[::-1]
@@ -120,24 +171,25 @@ def predict_rice(data):
     first = int(order[0])
     second = int(order[1])
 
+    label = str(classes[first])
+
     confidence = float(probabilities[first])
+
     margin = confidence - float(probabilities[second])
 
-    label = config["classes"][first]
-
     accepted = (
-        confidence >= config["threshold"]
-        and margin >= config["margin"]
+        confidence >= CONFIDENCE_THRESHOLD
+        and margin >= MARGIN_THRESHOLD
     )
 
     if label == "blast":
         accepted = accepted and (
-            confidence >= config["blast_threshold"]
+            confidence >= BLAST_THRESHOLD
         )
 
     if label == "bacterial_leaf_blight":
         accepted = accepted and (
-            confidence >= config["blb_threshold"]
+            confidence >= BLB_THRESHOLD
         )
 
     if label == "other":
@@ -147,142 +199,41 @@ def predict_rice(data):
         "model": "Kom Bish Rice Classifier",
         "crop": "paddy",
         "prediction": label if accepted else None,
+        "top_class": label,
         "confidence": round(confidence * 100, 2),
-        "status": "prediction" if accepted else "refer_to_expert"
-    }
-
-
-@lru_cache(maxsize=1)
-def load_general():
-    from ai_edge_litert.interpreter import Interpreter
-
-    model_path = hf_hub_download(
-        PLANT_REPO,
-        "plantulus_doctor_fp16.tflite"
-    )
-
-    classes_path = hf_hub_download(
-        PLANT_REPO,
-        "classes.json"
-    )
-
-    info_path = hf_hub_download(
-        PLANT_REPO,
-        "class_info.json"
-    )
-
-    with open(classes_path, encoding="utf-8") as f:
-        classes = json.load(f)
-
-    with open(info_path, encoding="utf-8") as f:
-        info = json.load(f)
-
-    interpreter = Interpreter(
-        model_path=model_path
-    )
-
-    interpreter.allocate_tensors()
-
-    return interpreter, classes, info
-
-
-def predict_general(data, crop):
-    interpreter, classes, info = load_general()
-
-    aliases = CROP_ALIASES[crop]
-
-    image = crop_center(
-        prepare_image(data), 256
-    )
-
-    image = crop_center(image, 224)
-
-    pixels = np.asarray(
-        image, dtype=np.float32
-    )
-
-    input_details = interpreter.get_input_details()
-    output_details = interpreter.get_output_details()
-
-    interpreter.set_tensor(
-        input_details[0]["index"],
-        np.expand_dims(pixels, axis=0)
-    )
-
-    interpreter.invoke()
-
-    output = interpreter.get_tensor(
-        output_details[0]["index"]
-    )[0]
-
-    if len(output) != len(classes):
-        raise RuntimeError("Model class mismatch")
-
-    supported = []
-
-    for i, label in enumerate(classes):
-        details = (
-            info[i] if isinstance(info, list)
-            else info.get(label, {})
-        )
-
-        plant = str(
-            details.get("plant", "")
-        ).lower()
-
-        if any(alias in plant for alias in aliases):
-            supported.append(i)
-
-    if not supported:
-        return {
-            "model": "Plantulus Doctor",
-            "crop": crop,
-            "prediction": None,
-            "status": "unsupported_crop",
-            "message": "No verified crop classes in this model."
-        }
-
-    best = max(
-        supported,
-        key=lambda i: float(output[i])
-    )
-
-    confidence = float(output[best])
-
-    if confidence < 0.75:
-        return {
-            "model": "Plantulus Doctor",
-            "crop": crop,
-            "prediction": None,
-            "confidence": round(confidence * 100, 2),
-            "status": "refer_to_expert"
-        }
-
-    details = (
-        info[best] if isinstance(info, list)
-        else info.get(classes[best], {})
-    )
-
-    return {
-        "model": "Plantulus Doctor",
-        "crop": crop,
-        "prediction": details.get(
-            "display_name", classes[best]
+        "margin": round(margin * 100, 2),
+        "status": (
+            "prediction"
+            if accepted
+            else "refer_to_expert"
         ),
-        "confidence": round(confidence * 100, 2),
-        "status": "candidate_prediction",
-        "message": "Expert confirmation required."
+        "message": (
+            "Expert confirmation required."
+            if accepted
+            else "Uncertain result. Consult an agriculture expert."
+        )
     }
 
 
 def predict_crop(data, crop):
+
     crop = crop.lower().strip()
 
-    if crop not in CROP_ALIASES:
+    if crop not in SUPPORTED_CROPS:
         raise ValueError("Unsupported crop")
 
     if crop == "paddy":
         return predict_rice(data)
 
-    return predict_general(data, crop)
+    return {
+        "model": None,
+        "crop": crop,
+        "prediction": None,
+        "status": "unsupported_crop",
+        "message": (
+            "A verified disease model is not connected "
+            "for this crop yet."
+        )
+    }
+    
     
