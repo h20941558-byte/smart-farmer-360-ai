@@ -1,4 +1,9 @@
+
 fastapi
-uvicorn
+uvicorn[standard]
 python-multipart
 pillow
+numpy<2
+onnxruntime
+ai-edge-litert
+huggingface_hub
