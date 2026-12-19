@@ -1,14 +1,12 @@
 
 import io
 import json
-import os
-from functools import lru_cache
-
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageOps
-from huggingface_hub import hf_hub_download
 
+from PIL import Image, ImageOps
+from functools import lru_cache
+from huggingface_hub import hf_hub_download
 
 RICE_REPO = "Raiyan465/kom-bish-rice-leaf"
 PLANT_REPO = "KumarjitC/plantulus-doctor"
@@ -25,88 +23,92 @@ CROP_ALIASES = {
 }
 
 
-def load_image(image_bytes):
-    image = Image.open(io.BytesIO(image_bytes))
-    image = ImageOps.exif_transpose(image)
-    return image.convert("RGB")
+def prepare_image(data):
+    image = Image.open(io.BytesIO(data))
+    image = ImageOps.exif_transpose(image).convert("RGB")
 
-
-def resize_shorter(image, size=256):
     width, height = image.size
-    scale = size / min(width, height)
+    scale = 256 / min(width, height)
 
-    new_size = (
+    image = image.resize((
         round(width * scale),
         round(height * scale)
-    )
+    ), Image.Resampling.BICUBIC)
 
-    return image.resize(new_size, Image.Resampling.BICUBIC)
-
-
-def center_crop(image, size):
     width, height = image.size
+    left = (width - 256) // 2
+    top = (height - 256) // 2
 
+    image = image.crop((
+        left, top, left + 256, top + 256
+    ))
+
+    return image
+
+
+def crop_center(image, size=224):
+    width, height = image.size
     left = (width - size) // 2
     top = (height - size) // 2
 
     return image.crop((
-        left,
-        top,
-        left + size,
-        top + size
+        left, top, left + size, top + size
     ))
 
 
 def softmax(values):
     values = values - np.max(values)
-    exp_values = np.exp(values)
-    return exp_values / np.sum(exp_values)
+    exp = np.exp(values)
+    return exp / np.sum(exp)
 
 
 @lru_cache(maxsize=1)
-def load_rice_model():
+def load_rice():
     model_path = hf_hub_download(
-        repo_id=RICE_REPO,
-        filename="model.onnx"
+        RICE_REPO, "model.onnx"
     )
 
     labels_path = hf_hub_download(
-        repo_id=RICE_REPO,
-        filename="labels.json"
+        RICE_REPO, "labels.json"
     )
 
-    with open(labels_path, "r", encoding="utf-8") as f:
-        labels = json.load(f)
+    with open(labels_path, encoding="utf-8") as f:
+        config = json.load(f)
 
     session = ort.InferenceSession(
         model_path,
         providers=["CPUExecutionProvider"]
     )
 
-    return session, labels
+    return session, config
 
 
-def predict_rice(image):
-    session, config = load_rice_model()
+def predict_rice(data):
+    session, config = load_rice()
 
-    image = resize_shorter(image, 256)
-    image = center_crop(image, 224)
+    image = crop_center(prepare_image(data))
 
     pixels = np.asarray(
-        image,
-        dtype=np.float32
+        image, dtype=np.float32
     ) / 255.0
 
-    mean = np.array(config["mean"], dtype=np.float32)
-    std = np.array(config["std"], dtype=np.float32)
+    mean = np.array(
+        [0.485, 0.456, 0.406],
+        dtype=np.float32
+    )
+
+    std = np.array(
+        [0.229, 0.224, 0.225],
+        dtype=np.float32
+    )
 
     pixels = (pixels - mean) / std
     pixels = np.transpose(pixels, (2, 0, 1))
     pixels = np.expand_dims(pixels, axis=0)
 
     output = session.run(
-        [config["onnx_output"]],
-        {config["onnx_input"]: pixels}
+        ["logits"],
+        {"input": pixels}
     )[0][0]
 
     probabilities = softmax(
@@ -146,93 +148,57 @@ def predict_rice(image):
         "crop": "paddy",
         "prediction": label if accepted else None,
         "confidence": round(confidence * 100, 2),
-        "status": "prediction" if accepted else "refer_to_expert",
-        "message": (
-            "Prediction passed model thresholds."
-            if accepted else
-            "Uncertain result. Consult an agriculture expert."
-        )
+        "status": "prediction" if accepted else "refer_to_expert"
     }
 
 
 @lru_cache(maxsize=1)
-def load_plant_model():
+def load_general():
+    from ai_edge_litert.interpreter import Interpreter
+
     model_path = hf_hub_download(
-        repo_id=PLANT_REPO,
-        filename="plantulus_doctor_fp16.tflite"
+        PLANT_REPO,
+        "plantulus_doctor_fp16.tflite"
     )
 
     classes_path = hf_hub_download(
-        repo_id=PLANT_REPO,
-        filename="classes.json"
+        PLANT_REPO,
+        "classes.json"
     )
 
     info_path = hf_hub_download(
-        repo_id=PLANT_REPO,
-        filename="class_info.json"
+        PLANT_REPO,
+        "class_info.json"
     )
 
-    with open(classes_path, "r", encoding="utf-8") as f:
+    with open(classes_path, encoding="utf-8") as f:
         classes = json.load(f)
 
-    with open(info_path, "r", encoding="utf-8") as f:
-        class_info = json.load(f)
+    with open(info_path, encoding="utf-8") as f:
+        info = json.load(f)
 
-    from ai_edge_litert.interpreter import Interpreter
+    interpreter = Interpreter(
+        model_path=model_path
+    )
 
-    interpreter = Interpreter(model_path=model_path)
     interpreter.allocate_tensors()
 
-    return interpreter, classes, class_info
+    return interpreter, classes, info
 
 
-def get_class_details(class_info, label, index):
-    if isinstance(class_info, list):
-        if index < len(class_info):
-            return class_info[index]
-        return {}
+def predict_general(data, crop):
+    interpreter, classes, info = load_general()
 
-    if isinstance(class_info, dict):
-        return class_info.get(label, {})
+    aliases = CROP_ALIASES[crop]
 
-    return {}
+    image = crop_center(
+        prepare_image(data), 256
+    )
 
-
-def predict_general_plant(image, crop):
-    interpreter, classes, class_info = load_plant_model()
-
-    aliases = CROP_ALIASES.get(crop, [])
-
-    supported = []
-
-    for index, label in enumerate(classes):
-        details = get_class_details(
-            class_info,
-            label,
-            index
-        )
-
-        plant = str(details.get("plant", "")).lower()
-
-        if any(alias in plant for alias in aliases):
-            supported.append(index)
-
-    if not supported:
-        return {
-            "model": "Plantulus Doctor",
-            "crop": crop,
-            "prediction": None,
-            "status": "unsupported_crop",
-            "message": "This model has no verified classes for this crop."
-        }
-
-    image = resize_shorter(image, 256)
-    image = center_crop(image, 256)
-    image = center_crop(image, 224)
+    image = crop_center(image, 224)
 
     pixels = np.asarray(
-        image,
-        dtype=np.float32
+        image, dtype=np.float32
     )
 
     input_details = interpreter.get_input_details()
@@ -249,53 +215,74 @@ def predict_general_plant(image, crop):
         output_details[0]["index"]
     )[0]
 
-    probabilities = np.asarray(output).flatten()
+    if len(output) != len(classes):
+        raise RuntimeError("Model class mismatch")
 
-    if len(probabilities) != len(classes):
-        raise RuntimeError("Model output and class labels mismatch.")
+    supported = []
 
-    best_index = int(np.argmax(probabilities))
-    confidence = float(probabilities[best_index])
+    for i, label in enumerate(classes):
+        details = (
+            info[i] if isinstance(info, list)
+            else info.get(label, {})
+        )
 
-    if best_index not in supported or confidence < 0.75:
+        plant = str(
+            details.get("plant", "")
+        ).lower()
+
+        if any(alias in plant for alias in aliases):
+            supported.append(i)
+
+    if not supported:
+        return {
+            "model": "Plantulus Doctor",
+            "crop": crop,
+            "prediction": None,
+            "status": "unsupported_crop",
+            "message": "No verified crop classes in this model."
+        }
+
+    best = max(
+        supported,
+        key=lambda i: float(output[i])
+    )
+
+    confidence = float(output[best])
+
+    if confidence < 0.75:
         return {
             "model": "Plantulus Doctor",
             "crop": crop,
             "prediction": None,
             "confidence": round(confidence * 100, 2),
-            "status": "refer_to_expert",
-            "message": "Uncertain or unsupported result."
+            "status": "refer_to_expert"
         }
 
-    details = get_class_details(
-        class_info,
-        classes[best_index],
-        best_index
+    details = (
+        info[best] if isinstance(info, list)
+        else info.get(classes[best], {})
     )
 
     return {
         "model": "Plantulus Doctor",
         "crop": crop,
         "prediction": details.get(
-            "display_name",
-            classes[best_index]
+            "display_name", classes[best]
         ),
         "confidence": round(confidence * 100, 2),
         "status": "candidate_prediction",
-        "message": "Pretrained model result. Expert confirmation required."
+        "message": "Expert confirmation required."
     }
 
 
-def predict_crop(image_bytes, crop):
+def predict_crop(data, crop):
     crop = crop.lower().strip()
 
     if crop not in CROP_ALIASES:
-        raise ValueError("Unsupported crop name.")
-
-    image = load_image(image_bytes)
+        raise ValueError("Unsupported crop")
 
     if crop == "paddy":
-        return predict_rice(image)
+        return predict_rice(data)
 
-    return predict_general_plant(image, crop)
-  
+    return predict_general(data, crop)
+    
